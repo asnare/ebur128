@@ -89,25 +89,7 @@ where
     F: FrameAccumulator + Default,
 {
     pub fn new() -> Self {
-        assert_eq!(ACTIVE_TAPS * FACTOR, TAPS);
-
-        let mut filter: [[_; FACTOR]; ACTIVE_TAPS] = [[0f32; FACTOR]; ACTIVE_TAPS];
-        for (j, coeff) in filter.iter_mut().flat_map(|x| x.iter_mut()).enumerate() {
-            let j = j as f64;
-            // Calculate Hanning window,
-            let window = TAPS + 1;
-            // Ignore one tap. (Last tap is zero anyways, and we want to hit an even multiple of 48)
-            let window = (window - 1) as f64;
-            let w = 0.5 * (1.0 - f64::cos(2.0 * PI * j / window));
-
-            // Calculate sinc and apply hanning window
-            let m = j - window / 2.0;
-            *coeff = if m.abs() > ALMOST_ZERO {
-                w * f64::sin(m * PI / FACTOR as f64) / (m * PI / FACTOR as f64)
-            } else {
-                w
-            } as f32;
-        }
+        let filter = coefficients::<ACTIVE_TAPS, FACTOR>().map(|tap| tap.map(|v| v as f32));
 
         Self {
             filter,
@@ -134,6 +116,97 @@ where
 
     pub fn reset(&mut self) {
         self.buffer = RollingBuffer::new();
+    }
+}
+
+fn coefficients<const ACTIVE_TAPS: usize, const FACTOR: usize>() -> [[f64; FACTOR]; ACTIVE_TAPS] {
+    assert_eq!(ACTIVE_TAPS * FACTOR, TAPS);
+
+    let mut filter: [[_; FACTOR]; ACTIVE_TAPS] = [[0.0; FACTOR]; ACTIVE_TAPS];
+    for (j, coeff) in filter.iter_mut().flat_map(|x| x.iter_mut()).enumerate() {
+        let j = j as f64;
+        // Calculate Hanning window,
+        let window = TAPS + 1;
+        // Ignore one tap. (Last tap is zero anyways, and we want to hit an even multiple of 48)
+        let window = (window - 1) as f64;
+        let w = 0.5 * (1.0 - f64::cos(2.0 * PI * j / window));
+
+        // Calculate sinc and apply hanning window
+        let m = j - window / 2.0;
+        *coeff = if m.abs() > ALMOST_ZERO {
+            w * f64::sin(m * PI / FACTOR as f64) / (m * PI / FACTOR as f64)
+        } else {
+            w
+        };
+    }
+
+    filter
+}
+
+#[cfg(any(
+    all(
+        feature = "precision-true-peak",
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(target_feature = "fma")
+    ),
+    all(test, feature = "precision-true-peak")
+))]
+pub(crate) mod wide {
+    use super::{coefficients, RollingBuffer};
+
+    // All channels share the same kernel. Preserve the existing f32 input and
+    // history, but retain the coefficients and each phase sum in f64.
+    #[derive(Debug)]
+    pub(crate) struct WideInterp<const N: usize, const P: usize> {
+        filter: [[f64; P]; N],
+        history: Box<[RollingBuffer<f32, N>]>,
+    }
+
+    impl<const N: usize, const P: usize> WideInterp<N, P> {
+        pub(crate) fn new(channels: usize) -> Self {
+            Self {
+                filter: coefficients(),
+                history: vec![RollingBuffer::new(); channels].into_boxed_slice(),
+            }
+        }
+
+        pub(crate) fn reset(&mut self) {
+            self.history.fill(RollingBuffer::new());
+        }
+
+        pub(crate) fn check_true_peak<
+            'a,
+            T: crate::utils::Sample + 'a,
+            S: crate::Samples<'a, T>,
+        >(
+            &mut self,
+            src: S,
+            peaks: &mut [f64],
+        ) {
+            assert_eq!(src.channels(), self.history.len());
+            assert_eq!(peaks.len(), self.history.len());
+            let filter = &self.filter;
+            for (c, (history, peak)) in self.history.iter_mut().zip(peaks).enumerate() {
+                let mut maxima = [f64::NEG_INFINITY; P];
+                src.foreach_sample(c, |s| {
+                    history.push_front(s.to_sample::<f32>());
+                    let mut sums = [0.0; P];
+                    for (tap, &input) in filter.iter().zip(history.as_ref()) {
+                        for i in 0..P {
+                            sums[i] += f64::from(input) * tap[i];
+                        }
+                    }
+                    for i in 0..P {
+                        maxima[i] = maxima[i].max(sums[i].abs());
+                    }
+                });
+                for value in maxima {
+                    if value > *peak {
+                        *peak = value;
+                    }
+                }
+            }
+        }
     }
 }
 

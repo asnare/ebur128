@@ -147,16 +147,83 @@ impl UpsamplingScanner {
     }
 }
 
+#[cfg(not(all(
+    feature = "precision-true-peak",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "fma")
+)))]
+mod dispatch {
+    pub(super) type Scanner = super::UpsamplingScanner;
+}
+
+// Only generic x86 builds with high precision need runtime dispatch.
+// Select the arithmetic once when the meter is created.
+#[cfg(all(
+    feature = "precision-true-peak",
+    any(target_arch = "x86", target_arch = "x86_64"),
+    not(target_feature = "fma")
+))]
+mod dispatch {
+    use super::UpsamplingScanner;
+    use crate::interp::wide::WideInterp;
+    use crate::utils::Sample;
+
+    #[derive(Debug)]
+    // Keep the existing scanner inline to avoid an extra allocation on FMA CPUs.
+    #[allow(clippy::large_enum_variant)]
+    pub(super) enum Scanner {
+        Fused(UpsamplingScanner),
+        Wide2(WideInterp<24, 2>),
+        Wide4(WideInterp<12, 4>),
+    }
+
+    impl Scanner {
+        pub(super) fn new(rate: u32, channels: u32) -> Option<Self> {
+            if rate >= 192_000 {
+                return None;
+            }
+            if std::is_x86_feature_detected!("fma") {
+                return UpsamplingScanner::new(rate, channels).map(Self::Fused);
+            }
+            if rate < 96_000 {
+                Some(Self::Wide4(WideInterp::new(channels as usize)))
+            } else {
+                Some(Self::Wide2(WideInterp::new(channels as usize)))
+            }
+        }
+
+        pub(super) fn reset(&mut self) {
+            match self {
+                Self::Fused(s) => s.reset(),
+                Self::Wide2(s) => s.reset(),
+                Self::Wide4(s) => s.reset(),
+            }
+        }
+
+        pub(super) fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
+            &mut self,
+            src: S,
+            peaks: &mut [f64],
+        ) {
+            match self {
+                Self::Fused(s) => s.check_true_peak(src, peaks),
+                Self::Wide2(s) => s.check_true_peak(src, peaks),
+                Self::Wide4(s) => s.check_true_peak(src, peaks),
+            }
+        }
+    }
+}
+
 /// True peak measurement.
 #[derive(Debug)]
 pub struct TruePeak {
     /// Interpolator/resampler.
-    interp: UpsamplingScanner,
+    interp: dispatch::Scanner,
 }
 
 impl TruePeak {
     pub fn new(rate: u32, channels: u32) -> Option<Self> {
-        UpsamplingScanner::new(rate, channels).map(|interp| Self { interp })
+        dispatch::Scanner::new(rate, channels).map(|interp| Self { interp })
     }
 
     pub fn reset(&mut self) {
@@ -174,6 +241,45 @@ impl TruePeak {
     pub fn seed<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(&mut self, src: S) {
         let mut true_peaks: SmallVec<[f64; 16]> = smallvec![0.0; src.channels()];
         self.interp.check_true_peak(src, &mut true_peaks)
+    }
+}
+
+#[cfg(all(test, feature = "precision-true-peak"))]
+#[test]
+fn wide_peak_history_and_reset() {
+    use crate::interp::wide::WideInterp;
+    // Exercise both fallback kernels even when running on a machine with FMA.
+    check(WideInterp::<24, 2>::new(2));
+    check(WideInterp::<12, 4>::new(2));
+
+    fn check<const N: usize, const P: usize>(mut scanner: WideInterp<N, P>) {
+        let left: Vec<_> = (0..100).map(|i| (i as f32 * 0.41).sin()).collect();
+        let right: Vec<_> = left.iter().map(|x| -x * 0.5).collect();
+        let samples: Vec<_> = left
+            .iter()
+            .zip(&right)
+            .flat_map(|(&a, &b)| [a, b])
+            .collect();
+        let mut peaks = [0.0; 2];
+        scanner.check_true_peak(crate::Planar::new(&[&left, &right]).unwrap(), &mut peaks);
+        assert!(peaks[0] > 0.99);
+        assert_eq!(peaks[0], peaks[1] * 2.0);
+        assert_ne!(peaks[0], f64::from(peaks[0] as f32));
+
+        scanner.reset();
+        let mut split = [0.0; 2];
+        for chunk in samples.chunks(14) {
+            scanner.check_true_peak(crate::Interleaved::new(chunk, 2).unwrap(), &mut split);
+        }
+        assert_eq!(peaks, split);
+
+        scanner.reset();
+        let mut silence = [0.0; 2];
+        scanner.check_true_peak(
+            crate::Interleaved::new(&[0.0f32; 48], 2).unwrap(),
+            &mut silence,
+        );
+        assert_eq!(silence, [0.0; 2]);
     }
 }
 
