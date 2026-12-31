@@ -202,6 +202,8 @@ impl<'a, S: Sample> Samples<'a, S> for Planar<'a, S> {
     fn foreach_frame<F: Frame<Sample = S>>(&self, mut func: impl FnMut(F)) {
         let channels = self.data.len();
         assert_eq!(F::CHANNELS, channels);
+        // Each frame needs the same index in every channel slice.
+        #[allow(clippy::needless_range_loop)]
         for f in self.start..self.end {
             func(F::from_fn(|c| self.data[c][f]));
         }
