@@ -42,6 +42,14 @@ enum UpsamplingScanner {
     Generic4F(Box<[InterpF<12, 4, [f32; 1]>]>),
 }
 
+#[cfg_attr(
+    all(
+        feature = "precision-true-peak",
+        target_arch = "x86_64",
+        not(target_feature = "fma")
+    ),
+    allow(dead_code)
+)]
 impl UpsamplingScanner {
     fn new(rate: u32, channels: u32) -> Option<Self> {
         enum Factor {
@@ -147,83 +155,30 @@ impl UpsamplingScanner {
     }
 }
 
-#[cfg(not(all(
-    feature = "precision-true-peak",
-    any(target_arch = "x86", target_arch = "x86_64"),
-    not(target_feature = "fma")
-)))]
-mod dispatch {
-    pub(super) type Scanner = super::UpsamplingScanner;
-}
-
-// Only generic x86 builds with high precision need runtime dispatch.
-// Select the arithmetic once when the meter is created.
+// Select the scanner at build time, including for generic x86-64 binaries.
 #[cfg(all(
     feature = "precision-true-peak",
-    any(target_arch = "x86", target_arch = "x86_64"),
+    target_arch = "x86_64",
     not(target_feature = "fma")
 ))]
-mod dispatch {
-    use super::UpsamplingScanner;
-    use crate::interp::WideInterp;
-    use crate::utils::Sample;
-
-    #[derive(Debug)]
-    // Keep the existing scanner inline to avoid an extra allocation on FMA CPUs.
-    #[allow(clippy::large_enum_variant)]
-    pub(super) enum Scanner {
-        Fused(UpsamplingScanner),
-        Wide2(WideInterp<24, 2>),
-        Wide4(WideInterp<12, 4>),
-    }
-
-    impl Scanner {
-        pub(super) fn new(rate: u32, channels: u32) -> Option<Self> {
-            if rate >= 192_000 {
-                return None;
-            }
-            if std::is_x86_feature_detected!("fma") {
-                return UpsamplingScanner::new(rate, channels).map(Self::Fused);
-            }
-            if rate < 96_000 {
-                Some(Self::Wide4(WideInterp::new(channels as usize)))
-            } else {
-                Some(Self::Wide2(WideInterp::new(channels as usize)))
-            }
-        }
-
-        pub(super) fn reset(&mut self) {
-            match self {
-                Self::Fused(s) => s.reset(),
-                Self::Wide2(s) => s.reset(),
-                Self::Wide4(s) => s.reset(),
-            }
-        }
-
-        pub(super) fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
-            &mut self,
-            src: S,
-            peaks: &mut [f64],
-        ) {
-            match self {
-                Self::Fused(s) => s.check_true_peak(src, peaks),
-                Self::Wide2(s) => s.check_true_peak(src, peaks),
-                Self::Wide4(s) => s.check_true_peak(src, peaks),
-            }
-        }
-    }
-}
+use crate::interp::WideScanner as Scanner;
+#[cfg(not(all(
+    feature = "precision-true-peak",
+    target_arch = "x86_64",
+    not(target_feature = "fma")
+)))]
+use UpsamplingScanner as Scanner;
 
 /// True peak measurement.
 #[derive(Debug)]
 pub struct TruePeak {
     /// Interpolator/resampler.
-    interp: dispatch::Scanner,
+    interp: Scanner,
 }
 
 impl TruePeak {
     pub fn new(rate: u32, channels: u32) -> Option<Self> {
-        dispatch::Scanner::new(rate, channels).map(|interp| Self { interp })
+        Scanner::new(rate, channels).map(|interp| Self { interp })
     }
 
     pub fn reset(&mut self) {
@@ -247,12 +202,12 @@ impl TruePeak {
 #[cfg(all(test, feature = "precision-true-peak"))]
 #[test]
 fn wide_peak_history_and_reset() {
-    use crate::interp::WideInterp;
+    use crate::interp::WideScanner;
     // Exercise both fallback kernels even when running on a machine with FMA.
-    check(WideInterp::<24, 2>::new(2));
-    check(WideInterp::<12, 4>::new(2));
+    check(WideScanner::new(96_000, 2).unwrap());
+    check(WideScanner::new(48_000, 2).unwrap());
 
-    fn check<const N: usize, const P: usize>(mut scanner: WideInterp<N, P>) {
+    fn check(mut scanner: WideScanner) {
         let left: Vec<_> = (0..100).map(|i| (i as f32 * 0.41).sin()).collect();
         let right: Vec<_> = left.iter().map(|x| -x * 0.5).collect();
         let samples: Vec<_> = left

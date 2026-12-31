@@ -36,7 +36,7 @@ reference-tests = []
 capi = []
 
 # Enabling this increases the precision of true-peak calculation slightly. Performance is best
-# on platforms with FMA. On x86 you can enable it explicitly with
+# when FMA is enabled at compile time. On x86-64 you can enable it explicitly with
 # `RUSTFLAGS="-C target-feature=+fma"` if your CPU supports it.
 precision-true-peak = []
 
