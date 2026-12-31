@@ -33,6 +33,10 @@
 //!   * Implements loudness range measurement ([EBU - TECH 3342](https://tech.ebu.ch/docs/tech/tech3342.pdf))
 //!   * True peak scanning
 //!   * Supports all samplerates by recalculation of the filter coefficients
+//!
+//! True-peak results are identical across platforms by default. With `precision-true-peak`,
+//! x86 and x86-64 CPUs without FMA use more accurate f64 arithmetic and can report
+//! slightly different true peaks.
 
 mod ebur128;
 pub use self::ebur128::*;

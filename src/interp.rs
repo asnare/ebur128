@@ -151,7 +151,22 @@ fn coefficients<const ACTIVE_TAPS: usize, const FACTOR: usize>() -> [[f64; FACTO
     ),
     all(test, feature = "precision-true-peak")
 ))]
-pub(crate) mod wide {
+pub(crate) use wide::WideInterp;
+
+// In high-precision builds for x86 and x86-64 that cannot assume FMA, the
+// scanner selects this implementation only on CPUs without hardware FMA.
+// Widening the coefficients and sums to f64 is much faster than emulating
+// correctly rounded f32 mul_add for every tap. The extra precision is a
+// side benefit. Tests exercise this path on other architectures too.
+#[cfg(any(
+    all(
+        feature = "precision-true-peak",
+        any(target_arch = "x86", target_arch = "x86_64"),
+        not(target_feature = "fma")
+    ),
+    all(test, feature = "precision-true-peak")
+))]
+mod wide {
     use super::{coefficients, RollingBuffer};
 
     // All channels share the same kernel. Preserve the existing f32 input and

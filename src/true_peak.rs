@@ -165,7 +165,7 @@ mod dispatch {
 ))]
 mod dispatch {
     use super::UpsamplingScanner;
-    use crate::interp::wide::WideInterp;
+    use crate::interp::WideInterp;
     use crate::utils::Sample;
 
     #[derive(Debug)]
@@ -247,7 +247,7 @@ impl TruePeak {
 #[cfg(all(test, feature = "precision-true-peak"))]
 #[test]
 fn wide_peak_history_and_reset() {
-    use crate::interp::wide::WideInterp;
+    use crate::interp::WideInterp;
     // Exercise both fallback kernels even when running on a machine with FMA.
     check(WideInterp::<24, 2>::new(2));
     check(WideInterp::<12, 4>::new(2));

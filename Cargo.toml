@@ -35,8 +35,9 @@ c-tests = ["cc", "internal-tests"] # and ebur128-c, quickcheck, quickcheck_macro
 reference-tests = []
 capi = []
 
-# Use fused f32 arithmetic for true peaks. On x86 without FMA, use f64
-# coefficients and accumulation instead. Peak values may differ across CPUs.
+# Enabling this increases the precision of true-peak calculation slightly. Performance is best
+# on platforms with FMA. On x86 you can enable it explicitly with
+# `RUSTFLAGS="-C target-feature=+fma"` if your CPU supports it.
 precision-true-peak = []
 
 

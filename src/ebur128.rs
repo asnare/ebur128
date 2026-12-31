@@ -961,9 +961,6 @@ impl EbuR128 {
     /// Uses an implementation defined algorithm to calculate the true peak. Do not try to compare
     /// resulting values across different versions of the library, as the algorithm may change.
     ///
-    /// With `precision-true-peak`, x86 CPUs without FMA use f64 coefficients and
-    /// accumulation. The same binary can report different peaks on different CPUs.
-    ///
     /// The current implementation uses a custom polyphase FIR interpolator to calculate true peak.
     /// Will oversample 4x for sample rates < 96000 Hz, 2x for sample rates < 192000 Hz and leave
     /// the signal unchanged for 192000 Hz.
@@ -990,9 +987,6 @@ impl EbuR128 {
     ///
     /// Uses an implementation defined algorithm to calculate the true peak. Do not try to compare
     /// resulting values across different versions of the library, as the algorithm may change.
-    ///
-    /// With `precision-true-peak`, x86 CPUs without FMA use f64 coefficients and
-    /// accumulation. The same binary can report different peaks on different CPUs.
     ///
     /// The current implementation uses a custom polyphase FIR interpolator to calculate true peak.
     /// Will oversample 4x for sample rates < 96000 Hz, 2x for sample rates < 192000 Hz and leave
