@@ -146,7 +146,9 @@ impl Filter {
 
     pub fn reset_peaks(&mut self) {
         self.sample_peak.fill(0.0);
-        self.true_peak.fill(0.0);
+        if self.tp.is_some() {
+            self.true_peak.fill(0.0);
+        }
     }
 
     pub fn reset(&mut self) {
@@ -183,18 +185,24 @@ impl Filter {
                 assert!(self.sample_peak.len() == self.channels as usize);
 
                 for (c, sample_peak) in self.sample_peak.iter_mut().enumerate() {
-                    let mut max = 0.0;
-
                     assert!(c < src.channels());
 
-                    src.foreach_sample(c, |sample| {
-                        let v = sample.as_f64_raw().abs();
-                        if v > max {
-                            max = v;
-                        }
-                    });
-
-                    max /= T::MAX_AMPLITUDE;
+                    // For short blocks the final reduction costs more than it saves.
+                    let max = if src.frames() < 32 {
+                        let mut peak = 0.0;
+                        src.foreach_sample(c, |s| peak = s.as_f64_raw().abs().max(peak));
+                        peak
+                    } else {
+                        // Rotate independent maxima to break the dependency between
+                        // consecutive samples. Starting at +0.0 keeps NaNs out.
+                        let mut peaks = [0.0; 4];
+                        src.foreach_sample(c, |s| {
+                            let x = s.as_f64_raw().abs();
+                            let peak = if x > peaks[0] { x } else { peaks[0] };
+                            peaks = [peaks[1], peaks[2], peaks[3], peak];
+                        });
+                        peaks.iter().copied().fold(0.0, f64::max)
+                    } / T::MAX_AMPLITUDE;
                     if max > *sample_peak {
                         *sample_peak = max;
                     }

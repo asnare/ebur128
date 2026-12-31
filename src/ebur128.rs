@@ -650,10 +650,8 @@ impl EbuR128 {
                 // 100ms are needed for all blocks besides the first one
                 self.needed_frames = self.samples_in_100ms;
             } else {
-                let (current, next) = src.split_at(num_frames);
-
                 self.filter.process(
-                    current,
+                    src,
                     &mut self.audio_data,
                     self.audio_data_index,
                     &self.channel_map,
@@ -666,8 +664,8 @@ impl EbuR128 {
                     self.short_term_frame_counter += num_frames;
                 }
 
-                src = next;
                 self.needed_frames -= num_frames;
+                break;
             }
         }
 
@@ -678,6 +676,10 @@ impl EbuR128 {
             if *prev_sample_peak > *sample_peak {
                 *sample_peak = *prev_sample_peak;
             }
+        }
+
+        if !self.mode.contains(Mode::TRUE_PEAK) {
+            return Ok(());
         }
 
         let prev_true_peak = self.filter.true_peak();
@@ -2372,6 +2374,23 @@ mod tests {
         ebu_c.add_frames_f64(&signal.data).unwrap();
 
         compare_results(&ebu, &ebu_c, signal.channels);
+    }
+
+    #[test]
+    fn sample_peak_block_lengths() {
+        let mut meter = EbuR128::new(1, 48_000, Mode::SAMPLE_PEAK).unwrap();
+        let mut samples = [f64::NAN; 37];
+        for len in 1..=samples.len() {
+            for i in 0..len {
+                samples[i] = -0.75;
+                meter.add_frames_f64(&samples[..len]).unwrap();
+                assert_eq!(meter.prev_sample_peak(0).unwrap(), 0.75);
+                samples[i] = f64::NAN;
+            }
+        }
+        meter.add_frames_f64(&[-0.0, f64::NAN]).unwrap();
+        assert_eq!(meter.prev_sample_peak(0).unwrap().to_bits(), 0);
+        assert_eq!(meter.sample_peak(0).unwrap(), 0.75);
     }
 
     #[test]

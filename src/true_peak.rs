@@ -42,6 +42,42 @@ enum UpsamplingScanner {
     Generic4F(Box<[InterpF<12, 4, [f32; 1]>]>),
 }
 
+// Keep all four phases independent until the end of the block so the
+// compiler can vectorize the stereo scan without reordering filter taps.
+#[inline(always)]
+fn stereo_four_phases<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
+    interpolator: &mut InterpF<12, 4, [f32; 2]>,
+    src: S,
+    peaks: &mut [f64],
+) {
+    assert!(src.channels() == 2 && peaks.len() == 2);
+    // Keep incoming peaks out of max() to preserve NaNs and signed-zero ties.
+    let mut maxima = [[f32::NEG_INFINITY; 4]; 2];
+    src.foreach_frame(|frame: [T; 2]| {
+        let phases = interpolator.interpolate(frame.map(|s| s.to_sample::<f32>()));
+        for (c, peak) in maxima.iter_mut().enumerate() {
+            for i in 0..4 {
+                peak[i] = peak[i].max(phases[i][c].abs());
+            }
+        }
+    });
+    reduce_phases(&maxima, peaks);
+}
+
+// Keep the horizontal reduction separate so LLVM can vectorize the hot loop.
+#[inline(never)]
+fn reduce_phases(maxima: &[[f32; 4]], peaks: &mut [f64]) {
+    for (phases, peak) in maxima.iter().zip(peaks) {
+        let mut max = *peak as f32;
+        for &sample in phases {
+            if sample > max {
+                max = sample;
+            }
+        }
+        *peak = max as f64;
+    }
+}
+
 impl UpsamplingScanner {
     fn new(rate: u32, channels: u32) -> Option<Self> {
         enum Factor {
@@ -113,7 +149,14 @@ impl UpsamplingScanner {
             }};
         }
 
+        // Software mul_add cannot take advantage of vectorized phases.
+        const USE_PHASES: bool = cfg!(any(
+            not(feature = "precision-true-peak"),
+            target_feature = "fma",
+            all(target_arch = "aarch64", target_feature = "neon")
+        ));
         match self {
+            Stereo4F(interpolator) if USE_PHASES => stereo_four_phases(interpolator, src, peaks),
             Mono2F(interpolator) => tp_specialized_impl!(1, interpolator),
             Stereo2F(interpolator) => tp_specialized_impl!(2, interpolator),
             Quad2F(interpolator) => tp_specialized_impl!(4, interpolator),
@@ -399,5 +442,41 @@ mod tests {
         }
 
         quickcheck::TestResult::passed()
+    }
+}
+
+#[test]
+fn four_phase_peaks_match_frame_order() {
+    // Exercise every phase across buffer wraps and irregular block boundaries.
+    let mut samples: Vec<f32> = (0..256)
+        .map(|i| ((i * 73 + i * i) % 251) as f32 / 128.0 - 1.0)
+        .collect();
+    samples[73] = f32::NAN;
+    samples[165] = f32::INFINITY;
+    for channels in [1, 2] {
+        let mut scanner = UpsamplingScanner::new(48_000, channels as u32).unwrap();
+        let mut reference = vec![InterpF::<12, 4, [f32; 1]>::new(); channels];
+        for (i, block) in samples.chunks(7 * channels).enumerate() {
+            // Start fresh each block so a previous peak cannot hide a mismatch.
+            let initial = [0.0, -0.0, 0.75, f64::NAN][i % 4];
+            let mut peaks = vec![initial; channels];
+            let mut expected = vec![initial as f32; channels];
+            scanner.check_true_peak(
+                crate::Interleaved::new(block, channels).unwrap(),
+                &mut peaks,
+            );
+            for frame in block.chunks_exact(channels) {
+                for c in 0..channels {
+                    for [sample] in reference[c].interpolate([frame[c]]) {
+                        if sample.abs() > expected[c] {
+                            expected[c] = sample.abs();
+                        }
+                    }
+                }
+            }
+            for (peak, expected) in peaks.iter().zip(expected) {
+                assert_eq!(peak.to_bits(), (expected as f64).to_bits());
+            }
+        }
     }
 }
