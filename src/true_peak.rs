@@ -42,15 +42,17 @@ enum UpsamplingScanner {
     Generic4F(Box<[InterpF<12, 4, [f32; 1]>]>),
 }
 
-#[cfg_attr(
-    all(
-        feature = "precision-true-peak",
-        target_arch = "x86_64",
-        not(target_feature = "fma")
-    ),
-    allow(dead_code)
-)]
-impl UpsamplingScanner {
+pub(crate) trait Scan: Sized {
+    fn new(rate: u32, channels: u32) -> Option<Self>;
+    fn reset(&mut self);
+    fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
+        &mut self,
+        src: S,
+        peaks: &mut [f64],
+    );
+}
+
+impl Scan for UpsamplingScanner {
     fn new(rate: u32, channels: u32) -> Option<Self> {
         enum Factor {
             Four,
@@ -80,7 +82,7 @@ impl UpsamplingScanner {
         })
     }
 
-    pub fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
+    fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
         &mut self,
         src: S,
         peaks: &mut [f64],
@@ -155,19 +157,25 @@ impl UpsamplingScanner {
     }
 }
 
-// Select the scanner at build time, including for generic x86-64 binaries.
-#[cfg(all(
+// Select the state type at build time so only one scanner occupies space.
+const USE_WIDE: bool = cfg!(all(
     feature = "precision-true-peak",
     target_arch = "x86_64",
     not(target_feature = "fma")
-))]
-use crate::interp::WideScanner as Scanner;
-#[cfg(not(all(
-    feature = "precision-true-peak",
-    target_arch = "x86_64",
-    not(target_feature = "fma")
-)))]
-use UpsamplingScanner as Scanner;
+));
+
+struct Select<const WIDE: bool>;
+trait SelectScanner {
+    type Scanner: Scan;
+}
+impl SelectScanner for Select<false> {
+    type Scanner = UpsamplingScanner;
+}
+impl SelectScanner for Select<true> {
+    type Scanner = crate::interp::WideScanner;
+}
+
+type Scanner = <Select<USE_WIDE> as SelectScanner>::Scanner;
 
 /// True peak measurement.
 #[derive(Debug)]

@@ -143,20 +143,12 @@ fn coefficients<const ACTIVE_TAPS: usize, const FACTOR: usize>() -> [[f64; FACTO
     filter
 }
 
-#[cfg(all(
-    feature = "precision-true-peak",
-    any(test, all(target_arch = "x86_64", not(target_feature = "fma")))
-))]
 pub(crate) use wide::WideScanner;
 
 // On x86-64 targets built without FMA, widening the coefficients and sums
 // is faster than emulating correctly rounded f32 mul_add for every tap.
 // The extra precision is a side benefit. Tests exercise both factors on
 // other targets too.
-#[cfg(all(
-    feature = "precision-true-peak",
-    any(test, all(target_arch = "x86_64", not(target_feature = "fma")))
-))]
 mod wide {
     use super::{coefficients, RollingBuffer};
 
@@ -166,8 +158,8 @@ mod wide {
         Four(WideInterp<12, 4>),
     }
 
-    impl WideScanner {
-        pub(crate) fn new(rate: u32, channels: u32) -> Option<Self> {
+    impl crate::true_peak::Scan for WideScanner {
+        fn new(rate: u32, channels: u32) -> Option<Self> {
             match rate {
                 0..=95_999 => Some(Self::Four(WideInterp::new(channels as usize))),
                 96_000..=191_999 => Some(Self::Two(WideInterp::new(channels as usize))),
@@ -175,18 +167,14 @@ mod wide {
             }
         }
 
-        pub(crate) fn reset(&mut self) {
+        fn reset(&mut self) {
             match self {
                 Self::Two(i) => i.reset(),
                 Self::Four(i) => i.reset(),
             }
         }
 
-        pub(crate) fn check_true_peak<
-            'a,
-            T: crate::utils::Sample + 'a,
-            S: crate::Samples<'a, T>,
-        >(
+        fn check_true_peak<'a, T: crate::utils::Sample + 'a, S: crate::Samples<'a, T>>(
             &mut self,
             src: S,
             peaks: &mut [f64],
