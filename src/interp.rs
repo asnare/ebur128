@@ -143,102 +143,94 @@ fn coefficients<const ACTIVE_TAPS: usize, const FACTOR: usize>() -> [[f64; FACTO
     filter
 }
 
-pub(crate) use wide::WideScanner;
-
 // On x86-64 targets built without FMA, widening the coefficients and sums
 // is faster than emulating correctly rounded f32 mul_add for every tap.
-// The extra precision is a side benefit. Tests exercise both factors on
-// other targets too.
-mod wide {
-    use super::{coefficients, RollingBuffer};
+// The extra precision is a side benefit. Input and history remain f32.
+#[derive(Debug)]
+pub(crate) struct WideInterp<const N: usize, const P: usize> {
+    filter: [[f64; P]; N],
+    history: Box<[RollingBuffer<f32, N>]>,
+}
 
-    #[derive(Debug)]
-    pub(crate) enum WideScanner {
-        Two(WideInterp<24, 2>),
-        Four(WideInterp<12, 4>),
-    }
-
-    impl crate::true_peak::Scan for WideScanner {
-        fn new(rate: u32, channels: u32) -> Option<Self> {
-            match rate {
-                0..=95_999 => Some(Self::Four(WideInterp::new(channels as usize))),
-                96_000..=191_999 => Some(Self::Two(WideInterp::new(channels as usize))),
-                _ => None,
-            }
-        }
-
-        fn reset(&mut self) {
-            match self {
-                Self::Two(i) => i.reset(),
-                Self::Four(i) => i.reset(),
-            }
-        }
-
-        fn check_true_peak<'a, T: crate::utils::Sample + 'a, S: crate::Samples<'a, T>>(
-            &mut self,
-            src: S,
-            peaks: &mut [f64],
-        ) {
-            match self {
-                Self::Two(i) => i.check_true_peak(src, peaks),
-                Self::Four(i) => i.check_true_peak(src, peaks),
-            }
+impl<const N: usize, const P: usize> WideInterp<N, P> {
+    pub(crate) fn new(channels: usize) -> Self {
+        Self {
+            filter: coefficients(),
+            history: vec![RollingBuffer::new(); channels].into_boxed_slice(),
         }
     }
 
-    // All channels share the same kernel. Preserve the existing f32 input and
-    // history, but retain the coefficients and each phase sum in f64.
-    #[derive(Debug)]
-    pub(crate) struct WideInterp<const N: usize, const P: usize> {
-        filter: [[f64; P]; N],
-        history: Box<[RollingBuffer<f32, N>]>,
+    pub(crate) fn reset(&mut self) {
+        self.history.fill(RollingBuffer::new());
     }
 
-    impl<const N: usize, const P: usize> WideInterp<N, P> {
-        pub(crate) fn new(channels: usize) -> Self {
-            Self {
-                filter: coefficients(),
-                history: vec![RollingBuffer::new(); channels].into_boxed_slice(),
-            }
-        }
-
-        pub(crate) fn reset(&mut self) {
-            self.history.fill(RollingBuffer::new());
-        }
-
-        pub(crate) fn check_true_peak<
-            'a,
-            T: crate::utils::Sample + 'a,
-            S: crate::Samples<'a, T>,
-        >(
-            &mut self,
-            src: S,
-            peaks: &mut [f64],
-        ) {
-            assert_eq!(src.channels(), self.history.len());
-            assert_eq!(peaks.len(), self.history.len());
-            let filter = &self.filter;
-            for (c, (history, peak)) in self.history.iter_mut().zip(peaks).enumerate() {
-                let mut maxima = [f64::NEG_INFINITY; P];
-                src.foreach_sample(c, |s| {
-                    history.push_front(s.to_sample::<f32>());
-                    let mut sums = [0.0; P];
-                    for (tap, &input) in filter.iter().zip(history.as_ref()) {
-                        for i in 0..P {
-                            sums[i] += f64::from(input) * tap[i];
-                        }
-                    }
+    pub(crate) fn check_true_peak<'a, T: crate::utils::Sample + 'a, S: crate::Samples<'a, T>>(
+        &mut self,
+        src: S,
+        peaks: &mut [f64],
+    ) {
+        assert_eq!(src.channels(), self.history.len());
+        assert_eq!(peaks.len(), self.history.len());
+        let filter = &self.filter;
+        for (c, (history, peak)) in self.history.iter_mut().zip(peaks).enumerate() {
+            let mut maxima = [f64::NEG_INFINITY; P];
+            src.foreach_sample(c, |s| {
+                history.push_front(s.to_sample::<f32>());
+                let mut sums = [0.0; P];
+                for (tap, &input) in filter.iter().zip(history.as_ref()) {
                     for i in 0..P {
-                        maxima[i] = maxima[i].max(sums[i].abs());
+                        sums[i] += f64::from(input) * tap[i];
                     }
-                });
-                for value in maxima {
-                    if value > *peak {
-                        *peak = value;
-                    }
+                }
+                for i in 0..P {
+                    maxima[i] = maxima[i].max(sums[i].abs());
+                }
+            });
+            for value in maxima {
+                if value > *peak {
+                    *peak = value;
                 }
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "precision-true-peak"))]
+#[test]
+fn wide_peak_history_and_reset() {
+    // Exercise both fallback kernels even when running on a machine with FMA.
+    check::<24, 2>();
+    check::<12, 4>();
+
+    fn check<const N: usize, const P: usize>() {
+        let mut scanner = WideInterp::<N, P>::new(2);
+        let left: Vec<_> = (0..100).map(|i| (i as f32 * 0.41).sin()).collect();
+        let right: Vec<_> = left.iter().map(|x| -x * 0.5).collect();
+        let samples: Vec<_> = left
+            .iter()
+            .zip(&right)
+            .flat_map(|(&a, &b)| [a, b])
+            .collect();
+        let mut peaks = [0.0; 2];
+        scanner.check_true_peak(crate::Planar::new(&[&left, &right]).unwrap(), &mut peaks);
+        assert!(peaks[0] > 0.99);
+        assert_eq!(peaks[0], peaks[1] * 2.0);
+        assert_ne!(peaks[0], f64::from(peaks[0] as f32));
+
+        scanner.reset();
+        let mut split = [0.0; 2];
+        for chunk in samples.chunks(14) {
+            scanner.check_true_peak(crate::Interleaved::new(chunk, 2).unwrap(), &mut split);
+        }
+        assert_eq!(peaks, split);
+
+        scanner.reset();
+        let mut silence = [0.0; 2];
+        scanner.check_true_peak(
+            crate::Interleaved::new(&[0.0f32; 48], 2).unwrap(),
+            &mut silence,
+        );
+        assert_eq!(silence, [0.0; 2]);
     }
 }
 

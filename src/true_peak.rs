@@ -19,15 +19,23 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-use crate::interp::InterpF;
+use crate::interp::{InterpF, WideInterp};
 use crate::utils::{FrameAccumulator, Sample};
 use dasp_frame::Frame;
 use smallvec::{smallvec, SmallVec};
 
 use UpsamplingScanner::*;
 
+const USE_WIDE: bool = cfg!(all(
+    feature = "precision-true-peak",
+    target_arch = "x86_64",
+    not(target_feature = "fma")
+));
+
 #[derive(Debug)]
 enum UpsamplingScanner {
+    Wide2F(WideInterp<24, 2>),
+    Wide4F(WideInterp<12, 4>),
     Mono2F(InterpF<24, 2, [f32; 1]>),
     Stereo2F(InterpF<24, 2, [f32; 2]>),
     Quad2F(InterpF<24, 2, [f32; 4]>),
@@ -42,17 +50,7 @@ enum UpsamplingScanner {
     Generic4F(Box<[InterpF<12, 4, [f32; 1]>]>),
 }
 
-pub(crate) trait Scan: Sized {
-    fn new(rate: u32, channels: u32) -> Option<Self>;
-    fn reset(&mut self);
-    fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
-        &mut self,
-        src: S,
-        peaks: &mut [f64],
-    );
-}
-
-impl Scan for UpsamplingScanner {
+impl UpsamplingScanner {
     fn new(rate: u32, channels: u32) -> Option<Self> {
         enum Factor {
             Four,
@@ -67,6 +65,8 @@ impl Scan for UpsamplingScanner {
         };
 
         Some(match (channels as usize, interp_factor) {
+            (c, Factor::Two) if USE_WIDE => Wide2F(WideInterp::new(c)),
+            (c, Factor::Four) if USE_WIDE => Wide4F(WideInterp::new(c)),
             (1, Factor::Two) => Mono2F(InterpF::new()),
             (2, Factor::Two) => Stereo2F(InterpF::new()),
             (4, Factor::Two) => Quad2F(InterpF::new()),
@@ -82,7 +82,7 @@ impl Scan for UpsamplingScanner {
         })
     }
 
-    fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
+    pub fn check_true_peak<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(
         &mut self,
         src: S,
         peaks: &mut [f64],
@@ -123,7 +123,13 @@ impl Scan for UpsamplingScanner {
             }};
         }
 
+        // The constructor only creates one family of variants per build.
+        // Make that invariant visible here so unused kernels compile away.
+        assert_eq!(matches!(self, Wide2F(_) | Wide4F(_)), USE_WIDE);
+
         match self {
+            Wide2F(interpolator) => interpolator.check_true_peak(src, peaks),
+            Wide4F(interpolator) => interpolator.check_true_peak(src, peaks),
             Mono2F(interpolator) => tp_specialized_impl!(1, interpolator),
             Stereo2F(interpolator) => tp_specialized_impl!(2, interpolator),
             Quad2F(interpolator) => tp_specialized_impl!(4, interpolator),
@@ -141,6 +147,8 @@ impl Scan for UpsamplingScanner {
 
     fn reset(&mut self) {
         match self {
+            Wide2F(interpolator) => interpolator.reset(),
+            Wide4F(interpolator) => interpolator.reset(),
             Mono2F(interpolator) => interpolator.reset(),
             Stereo2F(interpolator) => interpolator.reset(),
             Quad2F(interpolator) => interpolator.reset(),
@@ -157,36 +165,16 @@ impl Scan for UpsamplingScanner {
     }
 }
 
-// Select the state type at build time so only one scanner occupies space.
-const USE_WIDE: bool = cfg!(all(
-    feature = "precision-true-peak",
-    target_arch = "x86_64",
-    not(target_feature = "fma")
-));
-
-struct Select<const WIDE: bool>;
-trait SelectScanner {
-    type Scanner: Scan;
-}
-impl SelectScanner for Select<false> {
-    type Scanner = UpsamplingScanner;
-}
-impl SelectScanner for Select<true> {
-    type Scanner = crate::interp::WideScanner;
-}
-
-type Scanner = <Select<USE_WIDE> as SelectScanner>::Scanner;
-
 /// True peak measurement.
 #[derive(Debug)]
 pub struct TruePeak {
     /// Interpolator/resampler.
-    interp: Scanner,
+    interp: UpsamplingScanner,
 }
 
 impl TruePeak {
     pub fn new(rate: u32, channels: u32) -> Option<Self> {
-        Scanner::new(rate, channels).map(|interp| Self { interp })
+        UpsamplingScanner::new(rate, channels).map(|interp| Self { interp })
     }
 
     pub fn reset(&mut self) {
@@ -204,45 +192,6 @@ impl TruePeak {
     pub fn seed<'a, T: Sample + 'a, S: crate::Samples<'a, T>>(&mut self, src: S) {
         let mut true_peaks: SmallVec<[f64; 16]> = smallvec![0.0; src.channels()];
         self.interp.check_true_peak(src, &mut true_peaks)
-    }
-}
-
-#[cfg(all(test, feature = "precision-true-peak"))]
-#[test]
-fn wide_peak_history_and_reset() {
-    use crate::interp::WideScanner;
-    // Exercise both fallback kernels even when running on a machine with FMA.
-    check(WideScanner::new(96_000, 2).unwrap());
-    check(WideScanner::new(48_000, 2).unwrap());
-
-    fn check(mut scanner: WideScanner) {
-        let left: Vec<_> = (0..100).map(|i| (i as f32 * 0.41).sin()).collect();
-        let right: Vec<_> = left.iter().map(|x| -x * 0.5).collect();
-        let samples: Vec<_> = left
-            .iter()
-            .zip(&right)
-            .flat_map(|(&a, &b)| [a, b])
-            .collect();
-        let mut peaks = [0.0; 2];
-        scanner.check_true_peak(crate::Planar::new(&[&left, &right]).unwrap(), &mut peaks);
-        assert!(peaks[0] > 0.99);
-        assert_eq!(peaks[0], peaks[1] * 2.0);
-        assert_ne!(peaks[0], f64::from(peaks[0] as f32));
-
-        scanner.reset();
-        let mut split = [0.0; 2];
-        for chunk in samples.chunks(14) {
-            scanner.check_true_peak(crate::Interleaved::new(chunk, 2).unwrap(), &mut split);
-        }
-        assert_eq!(peaks, split);
-
-        scanner.reset();
-        let mut silence = [0.0; 2];
-        scanner.check_true_peak(
-            crate::Interleaved::new(&[0.0f32; 48], 2).unwrap(),
-            &mut silence,
-        );
-        assert_eq!(silence, [0.0; 2]);
     }
 }
 
