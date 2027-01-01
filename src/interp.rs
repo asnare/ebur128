@@ -20,6 +20,7 @@
 // THE SOFTWARE.
 
 use crate::utils::FrameAccumulator;
+use dasp_sample::{FromSample, Sample};
 use std::f64::consts::PI;
 
 const ALMOST_ZERO: f64 = 0.000001;
@@ -71,13 +72,14 @@ impl<T, const N: usize> AsRef<[T; N]> for RollingBuffer<T, N> {
 
 #[derive(Debug, Clone)]
 pub struct InterpF<const ACTIVE_TAPS: usize, const FACTOR: usize, F: FrameAccumulator> {
-    filter: [[f32; FACTOR]; ACTIVE_TAPS],
-    buffer: RollingBuffer<F, ACTIVE_TAPS>,
+    filter: [[F::Sample; FACTOR]; ACTIVE_TAPS],
+    buffer: RollingBuffer<F::Input, ACTIVE_TAPS>,
 }
 
 impl<const ACTIVE_TAPS: usize, const FACTOR: usize, F> Default for InterpF<ACTIVE_TAPS, FACTOR, F>
 where
     F: FrameAccumulator + Default,
+    F::Sample: FromSample<f64>,
 {
     fn default() -> Self {
         Self::new()
@@ -87,9 +89,29 @@ where
 impl<const ACTIVE_TAPS: usize, const FACTOR: usize, F> InterpF<ACTIVE_TAPS, FACTOR, F>
 where
     F: FrameAccumulator + Default,
+    F::Sample: FromSample<f64>,
 {
     pub fn new() -> Self {
-        let filter = coefficients::<ACTIVE_TAPS, FACTOR>().map(|tap| tap.map(|v| v as f32));
+        assert_eq!(ACTIVE_TAPS * FACTOR, TAPS);
+
+        let mut filter1: [[_; FACTOR]; ACTIVE_TAPS] = [[0.0; FACTOR]; ACTIVE_TAPS];
+        for (j, coeff) in filter1.iter_mut().flat_map(|x| x.iter_mut()).enumerate() {
+            let j = j as f64;
+            // Calculate Hanning window,
+            let window = TAPS + 1;
+            // Ignore one tap. (Last tap is zero anyways, and we want to hit an even multiple of 48)
+            let window = (window - 1) as f64;
+            let w = 0.5 * (1.0 - f64::cos(2.0 * PI * j / window));
+
+            // Calculate sinc and apply hanning window
+            let m = j - window / 2.0;
+            *coeff = if m.abs() > ALMOST_ZERO {
+                w * f64::sin(m * PI / FACTOR as f64) / (m * PI / FACTOR as f64)
+            } else {
+                w
+            };
+        }
+        let filter = filter1.map(|tap| tap.map(F::Sample::from_sample));
 
         Self {
             filter,
@@ -97,7 +119,7 @@ where
         }
     }
 
-    pub fn interpolate(&mut self, frame: F) -> [F; FACTOR] {
+    pub fn interpolate<const FMA: bool>(&mut self, frame: F::Input) -> [F; FACTOR] {
         // Write in Frames in reverse, to enable forward-scanning with filter
         self.buffer.push_front(frame);
 
@@ -107,7 +129,7 @@ where
 
         for (filter_coeffs, input_frame) in Iterator::zip(self.filter.iter(), buf) {
             for (output_frame, coeff) in Iterator::zip(output.iter_mut(), filter_coeffs) {
-                output_frame.scale_add(input_frame, *coeff);
+                output_frame.scale_add::<FMA>(input_frame, *coeff);
             }
         }
 
@@ -116,121 +138,6 @@ where
 
     pub fn reset(&mut self) {
         self.buffer = RollingBuffer::new();
-    }
-}
-
-fn coefficients<const ACTIVE_TAPS: usize, const FACTOR: usize>() -> [[f64; FACTOR]; ACTIVE_TAPS] {
-    assert_eq!(ACTIVE_TAPS * FACTOR, TAPS);
-
-    let mut filter: [[_; FACTOR]; ACTIVE_TAPS] = [[0.0; FACTOR]; ACTIVE_TAPS];
-    for (j, coeff) in filter.iter_mut().flat_map(|x| x.iter_mut()).enumerate() {
-        let j = j as f64;
-        // Calculate Hanning window,
-        let window = TAPS + 1;
-        // Ignore one tap. (Last tap is zero anyways, and we want to hit an even multiple of 48)
-        let window = (window - 1) as f64;
-        let w = 0.5 * (1.0 - f64::cos(2.0 * PI * j / window));
-
-        // Calculate sinc and apply hanning window
-        let m = j - window / 2.0;
-        *coeff = if m.abs() > ALMOST_ZERO {
-            w * f64::sin(m * PI / FACTOR as f64) / (m * PI / FACTOR as f64)
-        } else {
-            w
-        };
-    }
-
-    filter
-}
-
-// On x86-64 targets built without FMA, widening the coefficients and sums
-// is faster than emulating correctly rounded f32 mul_add for every tap.
-// The extra precision is a side benefit. Input and history remain f32.
-#[derive(Debug)]
-pub(crate) struct WideInterp<const N: usize, const P: usize> {
-    filter: [[f64; P]; N],
-    history: Box<[RollingBuffer<f32, N>]>,
-}
-
-impl<const N: usize, const P: usize> WideInterp<N, P> {
-    pub(crate) fn new(channels: usize) -> Self {
-        Self {
-            filter: coefficients(),
-            history: vec![RollingBuffer::new(); channels].into_boxed_slice(),
-        }
-    }
-
-    pub(crate) fn reset(&mut self) {
-        self.history.fill(RollingBuffer::new());
-    }
-
-    pub(crate) fn check_true_peak<'a, T: crate::utils::Sample + 'a, S: crate::Samples<'a, T>>(
-        &mut self,
-        src: S,
-        peaks: &mut [f64],
-    ) {
-        assert_eq!(src.channels(), self.history.len());
-        assert_eq!(peaks.len(), self.history.len());
-        let filter = &self.filter;
-        for (c, (history, peak)) in self.history.iter_mut().zip(peaks).enumerate() {
-            let mut maxima = [f64::NEG_INFINITY; P];
-            src.foreach_sample(c, |s| {
-                history.push_front(s.to_sample::<f32>());
-                let mut sums = [0.0; P];
-                for (tap, &input) in filter.iter().zip(history.as_ref()) {
-                    for i in 0..P {
-                        sums[i] += f64::from(input) * tap[i];
-                    }
-                }
-                for i in 0..P {
-                    maxima[i] = maxima[i].max(sums[i].abs());
-                }
-            });
-            for value in maxima {
-                if value > *peak {
-                    *peak = value;
-                }
-            }
-        }
-    }
-}
-
-#[cfg(all(test, feature = "precision-true-peak"))]
-#[test]
-fn wide_peak_history_and_reset() {
-    // Exercise both fallback kernels even when running on a machine with FMA.
-    check::<24, 2>();
-    check::<12, 4>();
-
-    fn check<const N: usize, const P: usize>() {
-        let mut scanner = WideInterp::<N, P>::new(2);
-        let left: Vec<_> = (0..100).map(|i| (i as f32 * 0.41).sin()).collect();
-        let right: Vec<_> = left.iter().map(|x| -x * 0.5).collect();
-        let samples: Vec<_> = left
-            .iter()
-            .zip(&right)
-            .flat_map(|(&a, &b)| [a, b])
-            .collect();
-        let mut peaks = [0.0; 2];
-        scanner.check_true_peak(crate::Planar::new(&[&left, &right]).unwrap(), &mut peaks);
-        assert!(peaks[0] > 0.99);
-        assert_eq!(peaks[0], peaks[1] * 2.0);
-        assert_ne!(peaks[0], f64::from(peaks[0] as f32));
-
-        scanner.reset();
-        let mut split = [0.0; 2];
-        for chunk in samples.chunks(14) {
-            scanner.check_true_peak(crate::Interleaved::new(chunk, 2).unwrap(), &mut split);
-        }
-        assert_eq!(peaks, split);
-
-        scanner.reset();
-        let mut silence = [0.0; 2];
-        scanner.check_true_peak(
-            crate::Interleaved::new(&[0.0f32; 48], 2).unwrap(),
-            &mut silence,
-        );
-        assert_eq!(silence, [0.0; 2]);
     }
 }
 
@@ -266,7 +173,7 @@ mod c_tests {
                 for (input_frame, output_frames) in
                     Iterator::zip(data_in.into_iter(), data_out.chunks_exact_mut(factor))
                 {
-                    output_frames.copy_from_slice(&interp.interpolate(*input_frame));
+                    output_frames.copy_from_slice(&interp.interpolate::<false>(*input_frame));
                 }
             }};
         }
@@ -279,8 +186,10 @@ mod c_tests {
                 for frame in 0..frames {
                     for channel in 0..$channels {
                         let in_sample = data_in[(frame * $channels) + channel];
-                        for (o, [output_sample]) in
-                            interp[channel].interpolate([in_sample]).iter().enumerate()
+                        for (o, [output_sample]) in interp[channel]
+                            .interpolate::<false>([in_sample])
+                            .iter()
+                            .enumerate()
                         {
                             let output_frame = frame * factor + o;
                             data_out[(output_frame * $channels) + channel] = *output_sample;

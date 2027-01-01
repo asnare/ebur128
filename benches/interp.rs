@@ -4,9 +4,19 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use std::hint::black_box;
 
-use ebur128::interp;
+use ebur128::{interp, true_peak::ACCUMULATION, utils::SampleAccumulator};
 
 pub fn criterion_benchmark(c: &mut Criterion) {
+    if ACCUMULATION.use_f64_acc {
+        bench_interp::<f64>(c);
+    } else {
+        bench_interp::<f32>(c);
+    }
+}
+
+fn bench_interp<Acc: SampleAccumulator + Default>(c: &mut Criterion) {
+    const FMA: bool = ACCUMULATION.use_fma;
+
     let mut data = vec![0f32; 48_000 * 5 * 2];
     let mut accumulator = 0.0;
     let step = 2.0 * std::f32::consts::PI * 440.0 / 48_000.0;
@@ -16,6 +26,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
         out[1] = val;
         accumulator += step;
     }
+    #[cfg(feature = "c-tests")]
     let mut data_out = vec![0.0f32; 48_000 * 5 * 2 * 2];
 
     let mut group = c.benchmark_group("interp create: 49 taps 2 factors 2ch");
@@ -35,7 +46,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     }
     group.bench_function("Rust", |b| {
         b.iter(|| {
-            let _interp = interp::InterpF::<24, 2, [f32; 4]>::new();
+            black_box(interp::InterpF::<24, 2, [Acc; 2]>::new());
         })
     });
 
@@ -60,13 +71,13 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     {
         let mut interp = interp::InterpF::<24, 2, _>::new();
         let (_, data, _) = unsafe { data.align_to::<[f32; 2]>() };
-        let (_, data_out, _) = unsafe { data_out.align_to_mut::<[f32; 2]>() };
+        let mut data_out = vec![[Acc::default(); 2]; data.len() * 2];
         group.bench_function("Rust", |b| {
             b.iter(|| {
                 for (input_frame, output_frames) in
                     Iterator::zip(data.iter(), data_out.chunks_exact_mut(2))
                 {
-                    output_frames.copy_from_slice(&interp.interpolate(*input_frame));
+                    output_frames.copy_from_slice(&interp.interpolate::<FMA>(*input_frame));
                 }
             })
         });
@@ -75,6 +86,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     group.finish();
 
     let mut group = c.benchmark_group("interp process: 49 taps 4 factors 2ch");
+    #[cfg(feature = "c-tests")]
     let mut data_out = vec![0.0f32; 48_000 * 5 * 2 * 4];
 
     #[cfg(feature = "c-tests")]
@@ -94,13 +106,13 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     {
         let mut interp = interp::InterpF::<12, 4, _>::new();
         let (_, data, _) = unsafe { data.align_to::<[f32; 2]>() };
-        let (_, data_out, _) = unsafe { data_out.align_to_mut::<[f32; 2]>() };
+        let mut data_out = vec![[Acc::default(); 2]; data.len() * 4];
         group.bench_function("Rust", |b| {
             b.iter(|| {
                 for (input_frame, output_frames) in
                     Iterator::zip(data.iter(), data_out.chunks_exact_mut(4))
                 {
-                    output_frames.copy_from_slice(&interp.interpolate(*input_frame));
+                    output_frames.copy_from_slice(&interp.interpolate::<FMA>(*input_frame));
                 }
             })
         });

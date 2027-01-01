@@ -19,23 +19,42 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 // THE SOFTWARE.
 
-use crate::interp::{InterpF, WideInterp};
-use crate::utils::{FrameAccumulator, Sample};
+use crate::interp::InterpF;
+use crate::utils::{FrameAccumulator, Sample, SampleAccumulator};
 use dasp_frame::Frame;
 use smallvec::{smallvec, SmallVec};
 
 use UpsamplingScanner::*;
 
-const USE_WIDE: bool = cfg!(all(
-    feature = "precision-true-peak",
-    target_arch = "x86_64",
-    not(target_feature = "fma")
-));
+pub struct Accumulation {
+    pub use_fma: bool,
+    pub use_f64_acc: bool,
+}
+
+pub const ACCUMULATION: Accumulation = {
+    if !cfg!(feature = "precision-true-peak") {
+        // Default precision, non-fused MA (with rounding between the product and the sum).
+        Accumulation {
+            use_fma: false,
+            use_f64_acc: false,
+        }
+    } else if cfg!(all(target_arch = "x86_64", not(target_feature = "fma"))) {
+        // Higher-precision, non-fused MA on x86-64 when fma is not available: faster than emulated FMA.
+        Accumulation {
+            use_fma: false,
+            use_f64_acc: true,
+        }
+    } else {
+        // Higher-precision, fused MA on (with no rounding between the product and the sum).
+        Accumulation {
+            use_fma: true,
+            use_f64_acc: false,
+        }
+    }
+};
 
 #[derive(Debug)]
 enum UpsamplingScanner {
-    Wide2F(WideInterp<24, 2>),
-    Wide4F(WideInterp<12, 4>),
     Mono2F(InterpF<24, 2, [f32; 1]>),
     Stereo2F(InterpF<24, 2, [f32; 2]>),
     Quad2F(InterpF<24, 2, [f32; 4]>),
@@ -48,6 +67,8 @@ enum UpsamplingScanner {
     OctoSurround4F(InterpF<12, 4, [f32; 8]>),
     Generic2F(Box<[InterpF<24, 2, [f32; 1]>]>),
     Generic4F(Box<[InterpF<12, 4, [f32; 1]>]>),
+    GenericF64Acc2F(Box<[InterpF<24, 2, [f64; 1]>]>),
+    GenericF64Acc4F(Box<[InterpF<12, 4, [f64; 1]>]>),
 }
 
 impl UpsamplingScanner {
@@ -64,9 +85,10 @@ impl UpsamplingScanner {
             return None;
         };
 
+        const USE_F64: bool = ACCUMULATION.use_f64_acc;
         Some(match (channels as usize, interp_factor) {
-            (c, Factor::Two) if USE_WIDE => Wide2F(WideInterp::new(c)),
-            (c, Factor::Four) if USE_WIDE => Wide4F(WideInterp::new(c)),
+            (c, Factor::Two) if USE_F64 => GenericF64Acc2F(vec![InterpF::new(); c].into()),
+            (c, Factor::Four) if USE_F64 => GenericF64Acc4F(vec![InterpF::new(); c].into()),
             (1, Factor::Two) => Mono2F(InterpF::new()),
             (2, Factor::Two) => Stereo2F(InterpF::new()),
             (4, Factor::Two) => Quad2F(InterpF::new()),
@@ -87,6 +109,7 @@ impl UpsamplingScanner {
         src: S,
         peaks: &mut [f64],
     ) {
+        const USE_FMA: bool = ACCUMULATION.use_fma;
         macro_rules! tp_specialized_impl {
             ( $channels:expr, $interpolator:expr ) => {{
                 const CHANNELS: usize = $channels;
@@ -95,7 +118,7 @@ impl UpsamplingScanner {
 
                 src.foreach_frame(|frame: [T; CHANNELS]| {
                     let frame_f32: [f32; CHANNELS] = Frame::map(frame, |s| s.to_sample::<f32>());
-                    for new_frame in &$interpolator.interpolate(frame_f32) {
+                    for new_frame in &$interpolator.interpolate::<USE_FMA>(frame_f32) {
                         tmp_peaks.retain_max_samples(&Frame::map(*new_frame, |s| s.abs()));
                     }
                 });
@@ -105,31 +128,41 @@ impl UpsamplingScanner {
             }};
         }
 
-        macro_rules! tp_generic_impl {
-            ( $interpolators:expr ) => {{
-                assert!(src.channels() == $interpolators.len() && src.channels() == peaks.len());
-                for (c, (interpolator, channel_peak)) in
-                    Iterator::zip($interpolators.iter_mut(), peaks.iter_mut()).enumerate()
-                {
-                    src.foreach_sample(c, move |s| {
-                        for [new_sample] in &interpolator.interpolate([s.to_sample::<f32>()]) {
-                            let new_sample = new_sample.abs() as f64;
-                            if new_sample > *channel_peak {
-                                *channel_peak = new_sample;
-                            }
-                        }
-                    });
+        fn scan_acc<
+            'a,
+            T: Sample + 'a,
+            S: crate::Samples<'a, T>,
+            A: SampleAccumulator + Default,
+            const N: usize,
+            const P: usize,
+        >(
+            interpolators: &mut [InterpF<N, P, [A; 1]>],
+            src: S,
+            peaks: &mut [f64],
+        ) {
+            assert!(src.channels() == interpolators.len() && src.channels() == peaks.len());
+            for (c, (interp, peak)) in interpolators.iter_mut().zip(peaks).enumerate() {
+                let mut maxima = [A::from_sample(f64::NEG_INFINITY); P];
+                src.foreach_sample(c, |s| {
+                    let sums = interp.interpolate::<USE_FMA>([s.to_sample::<f32>()]);
+                    for i in 0..P {
+                        maxima[i] = maxima[i].max_abs(sums[i][0]);
+                    }
+                });
+                for value in maxima {
+                    *peak = peak.max(value.as_f64_raw());
                 }
-            }};
+            }
         }
 
         // The constructor only creates one family of variants per build.
         // Make that invariant visible here so unused kernels compile away.
-        assert_eq!(matches!(self, Wide2F(_) | Wide4F(_)), USE_WIDE);
+        assert_eq!(
+            matches!(self, GenericF64Acc2F(_) | GenericF64Acc4F(_)),
+            ACCUMULATION.use_f64_acc
+        );
 
         match self {
-            Wide2F(interpolator) => interpolator.check_true_peak(src, peaks),
-            Wide4F(interpolator) => interpolator.check_true_peak(src, peaks),
             Mono2F(interpolator) => tp_specialized_impl!(1, interpolator),
             Stereo2F(interpolator) => tp_specialized_impl!(2, interpolator),
             Quad2F(interpolator) => tp_specialized_impl!(4, interpolator),
@@ -140,15 +173,15 @@ impl UpsamplingScanner {
             Quad4F(interpolator) => tp_specialized_impl!(4, interpolator),
             Surround4F(interpolator) => tp_specialized_impl!(6, interpolator),
             OctoSurround4F(interpolator) => tp_specialized_impl!(8, interpolator),
-            Generic2F(interpolators) => tp_generic_impl!(interpolators),
-            Generic4F(interpolators) => tp_generic_impl!(interpolators),
+            Generic2F(interpolators) => scan_acc(interpolators, src, peaks),
+            Generic4F(interpolators) => scan_acc(interpolators, src, peaks),
+            GenericF64Acc2F(interpolator) => scan_acc(interpolator, src, peaks),
+            GenericF64Acc4F(interpolator) => scan_acc(interpolator, src, peaks),
         }
     }
 
     fn reset(&mut self) {
         match self {
-            Wide2F(interpolator) => interpolator.reset(),
-            Wide4F(interpolator) => interpolator.reset(),
             Mono2F(interpolator) => interpolator.reset(),
             Stereo2F(interpolator) => interpolator.reset(),
             Quad2F(interpolator) => interpolator.reset(),
@@ -161,6 +194,8 @@ impl UpsamplingScanner {
             OctoSurround4F(interpolator) => interpolator.reset(),
             Generic2F(interpolators) => interpolators.iter_mut().for_each(InterpF::reset),
             Generic4F(interpolators) => interpolators.iter_mut().for_each(InterpF::reset),
+            GenericF64Acc2F(interpolator) => interpolator.iter_mut().for_each(InterpF::reset),
+            GenericF64Acc4F(interpolator) => interpolator.iter_mut().for_each(InterpF::reset),
         }
     }
 }
