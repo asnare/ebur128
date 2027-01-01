@@ -34,9 +34,9 @@
 //!   * True peak scanning
 //!   * Supports all samplerates by recalculation of the filter coefficients
 //!
-//! True-peak results are identical across platforms by default. With `precision-true-peak`,
-//! x86-64 builds without the FMA target feature use more accurate f64 arithmetic and
-//! can report slightly different true peaks, even on CPUs that support FMA.
+//! By default, true-peak calculations use the same arithmetic on all platforms. With
+//! `precision-true-peak`, x86-64 builds without the FMA target feature use more accurate f64
+//! arithmetic and can report slightly different true peaks (even if the runtime CPU supports FMA).
 
 mod ebur128;
 pub use self::ebur128::*;
